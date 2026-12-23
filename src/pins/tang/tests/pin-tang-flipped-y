@@ -1,0 +1,134 @@
+#!/bin/bash -xe
+# vim: set tabstop=8 shiftwidth=4 softtabstop=4 expandtab smarttab colorcolumn=80:
+#
+# Decryption against servers that may answer with the wrong Y coordinate,
+# because their exchange key lives in a secure element that only gives out X
+# (latchset/tang#159).
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+
+. tang-common-test-functions
+
+on_exit() {
+    exit_status=$?
+    tang_stop "${TMP}"
+    [ -d "$TMP" ] && rm -rf "$TMP"
+    exit "${exit_status}"
+}
+
+trap 'on_exit' EXIT
+
+TMP="$(mktemp -d)"
+
+alg() {
+    jose fmt -j- -g alg -u- <<< "$(jose b64 dec -i- <<< "${1%%.*}")"
+}
+
+# Decrypts $1 and compares every byte with the file $2.
+check() {
+    echo -n "$1" | clevis decrypt > "${TMP}/out"
+    cmp "$2" "${TMP}/out"
+}
+
+# Decrypting $1 fails, and nothing at all is written.
+refuse() {
+    if echo -n "$1" | clevis decrypt > "${TMP}/out"; then return 1; fi
+    if [ -s "${TMP}/out" ]; then return 1; fi
+}
+
+# Replaces the first character of the ciphertext of $1.
+alter() {
+    local h k i c t
+    IFS=. read -r h k i c t <<< "$1"
+    case "$c" in A*) c="B${c#?}" ;; *) c="A${c#?}" ;; esac
+    echo -n "$h.$k.$i.$c.$t"
+}
+
+tang_run "${TMP}" sig exc
+port=$(tang_get_port "${TMP}")
+cfg="$(printf '{"url":"http://localhost:%s"}' "$port")"
+
+echo -n "hi" > "${TMP}/text"
+printf 'a\0b\0\0c\n\n' > "${TMP}/bin"
+head -c 16384 /dev/urandom > "${TMP}/large"
+
+# New JWEs are what every clevis reads: direct ECDH-ES.
+text="$(clevis encrypt tang "$cfg" -y < "${TMP}/text")"
+bin="$(clevis encrypt tang "$cfg" -y < "${TMP}/bin")"
+large="$(clevis encrypt tang "$cfg" -y < "${TMP}/large")"
+test "$(alg "$text")" == "ECDH-ES"
+
+# JWEs made with key wrapping (truenas-clevis v0.0.6) decrypt too.
+sed 's/"alg":"ECDH-ES"/"alg":"ECDH-ES+A256KW"/' \
+    "$(command -v clevis-encrypt-tang)" > "${TMP}/clevis-encrypt-tang-kw"
+chmod +x "${TMP}/clevis-encrypt-tang-kw"
+kw="$("${TMP}/clevis-encrypt-tang-kw" "$cfg" -y < "${TMP}/bin")"
+test "$(alg "$kw")" == "ECDH-ES+A256KW"
+
+# Shares of sss are binary, and sss only looks at how long a share is, so a
+# wrong share from one server would spoil the others.
+sss="$(clevis encrypt sss "{\"t\":2,\"pins\":{\"tang\":[$cfg,$cfg],\"sss\":{\"t\":1,\"pins\":{\"tang\":[$cfg]}}}}" -y < "${TMP}/bin")"
+
+all() {
+    check "$text" "${TMP}/text"
+    check "$bin" "${TMP}/bin"
+    check "$large" "${TMP}/large"
+    check "$kw" "${TMP}/bin"
+    for _ in 1 2 3; do
+        check "$sss" "${TMP}/bin"
+    done
+    refuse "$(alter "$text")"
+    refuse "$(alter "$bin")"
+    refuse "$(alter "$kw")"
+}
+
+# A plain tang server.
+all
+
+# The same server, seen through a curl that changes its answers.
+real_curl="$(command -v curl)"
+mkdir -p "${TMP}/shim"
+cat > "${TMP}/shim/curl" << EOF
+#!/bin/bash -e
+out="\$("${real_curl}" "\$@")"
+case "\$*" in
+    */rec/*) . "${TMP}/answer" ;;
+esac
+printf '%s' "\$out"
+EOF
+chmod +x "${TMP}/shim/curl"
+PATH="${TMP}/shim:${PATH}"
+
+# -Y, like a server that has rebuilt Y from X and picked the wrong root. The
+# exchange of two public keys subtracts the points: (P - Y) - P = -Y.
+cat > "${TMP}/answer" << 'EOF'
+ecmr='{"alg":"ECMR"}'
+crv="$(jose fmt -j- -g crv -u- <<< "$out")"
+p="$(jose jwk gen -i "{\"alg\":\"ECMR\",\"crv\":\"$crv\"}" | jose jwk pub -i-)"
+neg="$(jose jwk exc -i "$ecmr" -l- -r- <<< "$p$out")"
+neg="$(jose jwk exc -i "$ecmr" -l- -r- <<< "$neg$p")"
+test "$(jose fmt -j- -g x -u- <<< "$neg")" == "$(jose fmt -j- -g x -u- <<< "$out")"
+test "$(jose fmt -j- -g y -u- <<< "$neg")" != "$(jose fmt -j- -g y -u- <<< "$out")"
+out="$neg"
+EOF
+all
+
+# A point that has nothing to do with the request: neither Y works.
+cat > "${TMP}/answer" << 'EOF'
+crv="$(jose fmt -j- -g crv -u- <<< "$out")"
+out="$(jose jwk gen -i "{\"alg\":\"ECMR\",\"crv\":\"$crv\"}" | jose jwk pub -i-)"
+EOF
+refuse "$text"
+refuse "$bin"
+refuse "$kw"
+
+# Not a point.
+echo 'out="<html>"' > "${TMP}/answer"
+refuse "$text"
+
+# No answer at all.
+tang_stop "${TMP}"
+refuse "$text"

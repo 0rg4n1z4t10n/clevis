@@ -113,6 +113,35 @@ fi
 
 tmp="$(jose jwk exc -i '{"alg":"ECMR"}' -l- -r- <<< "$eph$srv")"
 rep="$(jose jwk pub -i- <<< "$rep")"
-jwk="$(jose jwk exc -l- -r- <<< "$rep$tmp")"
-(echo -n "$jwk$hdr."; /bin/cat) | jose jwe dec -k- -i-
-exit $?
+jwe="$hdr.$(/bin/cat)"
+
+# Decrypts with the shared key $1, writing plaintext only if it is authentic.
+# jose before v16 streams plaintext out before it checks the authentication
+# tag, so the first run throws its output away and only its status counts.
+decrypt() {
+    printf '%s' "$1$jwe" | jose jwe dec -k- -i- >/dev/null 2>&1 || return 1
+    printf '%s' "$1$jwe" | jose jwe dec -k- -i-
+}
+
+# The server's answer is the point Y; the shared key is Y - tmp.
+if jwk="$(jose jwk exc -l- -r- <<< "$rep$tmp")" && decrypt "$jwk"; then
+    exit 0
+fi
+
+# Servers that keep their exchange key in a secure element (Apple Secure
+# Enclave, AWS KMS, YubiHSM, ATECC608B, ...) can only run ECDH, which returns
+# the X coordinate alone. Such a server has to rebuild the Y coordinate, and
+# picks the wrong one half of the time: it answers with -Y instead of Y. The
+# shared key is then -(Y + tmp), and as only the X coordinate of a shared key
+# is ever used, Y + tmp does as well.
+#
+# The exchange of two public keys is a subtraction, so negate tmp first, with
+# the server's public key as a helper: (srv - tmp) - srv = -tmp.
+neg="$(jose jwk exc -i '{"alg":"ECMR"}' -l- -r- <<< "$srv$tmp")"
+neg="$(jose jwk exc -i '{"alg":"ECMR"}' -l- -r- <<< "$neg$srv")"
+if jwk="$(jose jwk exc -l- -r- <<< "$rep$neg")" && decrypt "$jwk"; then
+    exit 0
+fi
+
+echo "Unable to decrypt with the key recovered from $url" >&2
+exit 1
