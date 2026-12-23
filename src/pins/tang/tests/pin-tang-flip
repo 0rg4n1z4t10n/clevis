@@ -1,0 +1,90 @@
+#!/bin/bash -xe
+# vim: set tabstop=8 shiftwidth=4 softtabstop=4 expandtab smarttab colorcolumn=80:
+#
+# Decryption against servers that may return the recovered point with the
+# wrong Y coordinate (secure element backed servers, latchset/tang#159).
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+
+. tang-common-test-functions
+
+on_exit() {
+    exit_status=$?
+    tang_stop "${TMP}"
+    [ -d "$TMP" ] && rm -rf "$TMP"
+    exit "${exit_status}"
+}
+
+trap 'on_exit' EXIT
+
+TMP="$(mktemp -d)"
+
+alg() {
+    jose fmt -j- -g alg -u- <<< "$(jose b64 dec -i- <<< "${1%%.*}")"
+}
+
+# Plain tang server: new JWEs use key wrapping and decrypt as before.
+tang_run "${TMP}" sig exc
+port=$(tang_get_port "${TMP}")
+url="http://localhost:${port}"
+cfg="$(printf '{"url":"%s"}' "$url")"
+
+enc="$(echo -n "hi" | clevis encrypt tang "$cfg" -y)"
+test "$(alg "$enc")" == "ECDH-ES+A256KW"
+dec="$(echo -n "$enc" | clevis decrypt)"
+test "$dec" == "hi"
+
+# JWEs made before key wrapping was used (direct ECDH-ES) still decrypt, and
+# only the plaintext is written.
+sed 's/"alg":"ECDH-ES+A256KW"/"alg":"ECDH-ES"/' \
+    "$(command -v clevis-encrypt-tang)" > "${TMP}/clevis-encrypt-tang-legacy"
+chmod +x "${TMP}/clevis-encrypt-tang-legacy"
+old="$(echo -n "hi" | "${TMP}/clevis-encrypt-tang-legacy" "$cfg" -y)"
+test "$(alg "$old")" == "ECDH-ES"
+for _ in 1 2 3; do
+    dec="$(echo -n "$old" | clevis decrypt)"
+    test "$dec" == "hi"
+done
+
+# Same server, but every recovered point comes back with Y flipped, as from a
+# server that keeps its exchange key in a secure element and rebuilds Y from
+# the X that ECDH gives it. A curl shim earlier in PATH does the flipping.
+real_curl="$(command -v curl)"
+mkdir -p "${TMP}/bin"
+cat > "${TMP}/bin/curl" << EOF
+#!/bin/bash -e
+out="\$("${real_curl}" "\$@")"
+case "\$*" in
+    */rec/*) jose jwk pub -i- --flip <<< "\$out" ;;
+    *) printf '%s' "\$out" ;;
+esac
+EOF
+chmod +x "${TMP}/bin/curl"
+PATH="${TMP}/bin:${PATH}"
+
+for _ in 1 2 3; do
+    dec="$(echo -n "$enc" | clevis decrypt)"
+    test "$dec" == "hi"
+done
+
+# A direct ECDH-ES JWE cannot be recovered from such a server.
+! echo -n "$old" | clevis decrypt > /dev/null
+
+# Larger, binary-safe payload through the flipping server.
+head -c 65536 /dev/urandom > "${TMP}/plain"
+enc="$(clevis encrypt tang "$cfg" -y < "${TMP}/plain")"
+echo -n "$enc" | clevis decrypt > "${TMP}/out"
+cmp "${TMP}/plain" "${TMP}/out"
+
+# A tampered JWE is still rejected with both candidate keys.
+bad="${enc%?}A"
+[ "$bad" != "$enc" ] || bad="${enc%?}B"
+! echo -n "$bad" | clevis decrypt > /dev/null
+
+tang_stop "${TMP}"
+
+# Server down: fails as before.
+! echo -n "$enc" | clevis decrypt > /dev/null

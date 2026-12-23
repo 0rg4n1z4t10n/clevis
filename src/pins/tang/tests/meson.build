@@ -51,3 +51,4 @@ env.prepend('PATH',
 test('pin-tang', find_program('pin-tang'), env: env)
 test('tang-validate-adv', find_program('tang-validate-adv'), env: env)
 test('default-thp-alg', find_program('default-thp-alg'), env: env)
+test('pin-tang-flip', find_program('pin-tang-flip'), env: env)
