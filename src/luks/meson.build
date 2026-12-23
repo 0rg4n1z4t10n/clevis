@@ -70,8 +70,9 @@ else
   warning('Will not install LUKS support due to missing dependencies!')
 endif
 
-# Tests.
+# Tests. They need libcryptsetup (OLD_CRYPTSETUP is only set when it is
+# found); without it, configuring them fails, so skip them.
 
-if not meson.is_cross_build()
+if not meson.is_cross_build() and luksmeta_data.has('OLD_CRYPTSETUP')
   subdir('tests')
 endif
